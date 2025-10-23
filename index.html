@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Markdown 转 CSV</title>
+  <style>
+    :root { --bg:#0f172a; --panel:#111827; --text:#e5e7eb; --muted:#9ca3af; --accent:#22c55e; --border:#1f2937; }
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto}
+    header{padding:20px;border-bottom:1px solid var(--border)}
+    h1{margin:0;font-size:18px}
+    .wrap{display:grid;grid-template-columns:1fr;gap:16px;padding:16px}
+    @media(min-width:900px){.wrap{grid-template-columns:1fr 1fr}}
+    .card{background:var(--panel);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+    .card h2{margin:0;padding:12px 14px;border-bottom:1px solid var(--border);font-size:15px}
+    .card .body{padding:12px 14px}
+    textarea{width:100%;min-height:180px;background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px;resize:vertical}
+    .row{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}
+    .row > *{flex:0 0 auto}
+    input[type=file]{color:var(--muted)}
+    select,button{background:#0b1220;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 10px;cursor:pointer}
+    button.primary{background:var(--accent);border-color:#16a34a;color:#052e1b}
+    .hint{color:var(--muted);font-size:12px}
+    .tbl{width:100%;border-collapse:collapse;border:1px solid var(--border);margin-top:8px}
+    .tbl th,.tbl td{border:1px solid var(--border);padding:6px 8px;text-align:left}
+    .empty{padding:12px;color:var(--muted)}
+    footer{padding:12px 16px;color:var(--muted);border-top:1px solid var(--border);text-align:center}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>表格转换 CSV（支持 Markdown / Word）</h1>
+  </header>
+  <main class="wrap">
+    <section class="card">
+      <h2>导入 Markdown / Word</h2>
+      <div class="body">
+        <div class="row">
+          <input id="file" type="file" accept=".md,.markdown,.txt,.docx" />
+          <select id="delim">
+            <option value=",">分隔符：逗号 ,</option>
+            <option value=";">分隔符：分号 ;</option>
+            <option value="\t">分隔符：制表符 Tab</option>
+          </select>
+          <label style="display:flex;align-items:center;gap:6px;"><input id="headerFirst" type="checkbox" checked />首行作为表头</label>
+          <button id="clear">清空</button>
+          <button id="sample">填充示例</button>
+          <button class="primary" id="parseBtn">解析表格</button>
+        </div>
+        <textarea id="md" placeholder="在此粘贴或输入 Markdown，或通过上方“选择文件”上传 .docx 文档"></textarea>
+        <div class="hint">提示：支持 Markdown 表格与 Word .docx 表格（首行默认作为表头）。支持多表与分隔符选择。</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>解析结果与导出</h2>
+      <div class="body">
+        <div class="row">
+          <button id="exportAll">合并导出全部 CSV</button>
+        </div>
+        <div id="results"></div>
+      </div>
+    </section>
+  </main>
+  <footer>仅转换 Markdown 及 Word 文档中的表格到 CSV；其他内容将忽略。</footer>
+
+  <script src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.min.js"></script>
+  <script>
+    const el = id => document.getElementById(id);
+    const mdEl = el('md');
+    const fileEl = el('file');
+    const delimEl = el('delim');
+    const resultsEl = el('results');
+    const headerFirstEl = el('headerFirst');
+
+    let tables = [];
+    let lastDocxFile = null;
+
+    fileEl.addEventListener('change', async () => {
+      const f = fileEl.files?.[0];
+      if (!f) return;
+      const name = (f.name||'').toLowerCase();
+      if (name.endsWith('.docx')) {
+        lastDocxFile = f;
+        mdEl.value = '';
+        tables = await parseDocxFromFile(f, headerFirstEl.checked);
+        renderResults();
+      } else {
+        const text = await f.text();
+        lastDocxFile = null;
+        mdEl.value = text;
+        parseAndRender();
+      }
+    });
+    mdEl.addEventListener('input', debounce(parseAndRender, 300));
+    delimEl.addEventListener('change', parseAndRender);
+    el('parseBtn').addEventListener('click', parseAndRender);
+    headerFirstEl.addEventListener('change', async ()=>{ if (lastDocxFile){ tables = await parseDocxFromFile(lastDocxFile, headerFirstEl.checked); renderResults(); } });
+    el('clear').addEventListener('click', () => { mdEl.value=''; tables=[]; renderResults(); });
+    el('sample').addEventListener('click', () => {
+      mdEl.value = `# 示例文档\n\n以下是两个 Markdown 表：\n\n| 姓名 | 年龄 | 城市 |\n| --- |:---:| ---:|\n| 张三 | 28 | 上海 |\n| 李四 | 35 | 北京 |\n\n一些文本...\n\n| 产品 | 价格 | 库存 |\n|:---|---:|:---:|\n| A-100 | 12.50 | 120 |\n| B-200 | 8.99 | 0 |`; parseAndRender();
+    });
+    el('exportAll').addEventListener('click', () => {
+      if (!tables.length) return alert('未发现表格');
+      const d = delimEl.value; const eol = '\r\n';
+      const parts = tables.map((t,i)=>`# 表 ${i+1}${eol}`+tableToCSV(t,d,eol));
+      const csv = parts.join(eol);
+      download(csv, 'tables-combined.csv');
+    });
+
+    function debounce(fn, ms){ let h; return (...a)=>{ clearTimeout(h); h=setTimeout(()=>fn(...a), ms); } }
+
+    function parseAndRender(){ const md = mdEl.value || ''; tables = parseMarkdownTables(md); renderResults(); }
+
+    function renderResults(){
+      resultsEl.innerHTML = '';
+      if (!tables.length) { resultsEl.innerHTML = `<div class="empty">未识别到任何 Markdown 表格。</div>`; return; }
+      const d = delimEl.value;
+      tables.forEach((t, idx) => {
+        const div = document.createElement('div');
+        div.className = 'card';
+        const title = document.createElement('h2');
+        title.textContent = `表 ${idx+1}（${t.rows.length} 行，${t.header.length} 列）`;
+        div.appendChild(title);
+        const body = document.createElement('div'); body.className='body';
+        const tbl = document.createElement('table'); tbl.className='tbl';
+        const thead = document.createElement('thead'); const trH = document.createElement('tr');
+        t.header.forEach(c=>{ const th=document.createElement('th'); th.textContent=c; trH.appendChild(th); });
+        thead.appendChild(trH); tbl.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        (t.rows.slice(0, Math.max(2, Math.min(5, t.rows.length))) ).forEach(r=>{
+          const tr=document.createElement('tr'); r.forEach(c=>{ const td=document.createElement('td'); td.textContent=c; tr.appendChild(td); }); tbody.appendChild(tr);
+        });
+        tbl.appendChild(tbody);
+        body.appendChild(tbl);
+        const row = document.createElement('div'); row.className='row';
+        const btn = document.createElement('button'); btn.textContent='下载该表 CSV';
+        btn.addEventListener('click', ()=>{ const csv = tableToCSV(t, d, '\r\n'); download(csv, `table-${idx+1}.csv`); });
+        const copy = document.createElement('button'); copy.textContent='复制 CSV';
+        copy.addEventListener('click', async ()=>{ const csv=tableToCSV(t,d,'\r\n'); await navigator.clipboard.writeText(csv); copy.textContent='已复制'; setTimeout(()=>copy.textContent='复制 CSV',1200); });
+        row.appendChild(btn); row.appendChild(copy);
+        body.appendChild(row);
+        div.appendChild(body);
+        resultsEl.appendChild(div);
+      });
+    }
+
+    // --- Markdown 解析（表格） ---
+    function parseMarkdownTables(md){
+      const lines = md.split(/\r?\n/);
+      const out = []; let i=0; let fence=false;
+      const isFence = s=>/^\s*(```|~~~)/.test(s);
+      while(i<lines.length){
+        let line = lines[i]??''; if (isFence(line)) { fence=!fence; i++; continue; }
+        if (fence){ i++; continue; }
+        if (!line.includes('|')){ i++; continue; }
+        const next = lines[i+1]??'';
+        if (!isSeparatorLine(next)){ i++; continue; }
+        const header = splitRow(line);
+        i+=2; const rows=[];
+        while(i<lines.length){ const ln=lines[i]??''; if (isFence(ln)) break; if (!ln.includes('|')||/^\s*$/.test(ln)) break; rows.push(normalizeRow(splitRow(ln), header.length)); i++; }
+        out.push({ header: normalizeRow(header, header.length), rows });
+      }
+      return out;
+    }
+    function isSeparatorLine(s){
+      const t = s.trim().replace(/^\|/, '').replace(/\|$/, '');
+      const cells = t.split('|'); if (!cells.length) return false;
+      let ok = true, hasDash=false;
+      for(const c of cells){ const x=c.trim(); if (!/^:?-{3,}:?$/.test(x)) ok=false; if (/-{3,}/.test(x)) hasDash=true; }
+      return ok && hasDash;
+    }
+    function splitRow(s){
+      let t = s.trim(); if (t.startsWith('|')) t=t.slice(1); if (t.endsWith('|')) t=t.slice(0,-1);
+      const out=[]; let cur='';
+      for(let i=0;i<t.length;i++){
+        const ch=t[i], prev=t[i-1];
+        if (ch==='|' && prev!=='\\'){ out.push(cur); cur=''; }
+        else { cur+=ch; }
+      }
+      out.push(cur);
+      return out.map(c=>c.replace(/\\\|/g,'|').replace(/\\\\/g,'\\').trim());
+    }
+    function normalizeRow(arr, n){ const a=arr.slice(0,n); while(a.length<n) a.push(''); return a; }
+
+    // --- CSV 导出 ---
+    function tableToCSV(table, delim, eol){
+      const rows = [ table.header, ...table.rows ];
+      return rows.map(r=> r.map(cell=> csvEscape(cell, delim)).join(delim) ).join(eol);
+    }
+    function csvEscape(v, delim){
+      const s = String(v??''); const mustQuote = /["\n\r]/.test(s) || s.includes(delim) || /^\s|\s$/.test(s);
+      const q = s.replace(/"/g,'""'); return mustQuote ? '"'+q+'"' : q;
+    }
+    function download(text, name){ const blob = new Blob([text], {type:'text/csv;charset=utf-8'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href), 1000); }
+
+    // --- DOCX 解析（Word .docx 表格） ---
+    async function parseDocxFromFile(file, headerFirst=true){
+      const buf = await file.arrayBuffer();
+      return parseDocxTables(buf, headerFirst);
+    }
+    function parseDocxTables(arrayBuffer, headerFirst=true){
+      try{
+        const zip = fflate.unzipSync(new Uint8Array(arrayBuffer));
+        const docXml = zip['word/document.xml'];
+        if (!docXml) { alert('DOCX 文件中未找到 document.xml'); return []; }
+        const xmlStr = new TextDecoder('utf-8').decode(docXml);
+        const dom = new DOMParser().parseFromString(xmlStr, 'application/xml');
+        const WNS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+        const tbls = dom.getElementsByTagNameNS ? dom.getElementsByTagNameNS(WNS,'tbl') : dom.getElementsByTagName('w:tbl');
+        const out = [];
+        for (let ti=0; ti<tbls.length; ti++){
+          const tbl = tbls[ti];
+          const trs = tbl.getElementsByTagNameNS ? tbl.getElementsByTagNameNS(WNS,'tr') : tbl.getElementsByTagName('w:tr');
+          const rows = [];
+          for (let ri=0; ri<trs.length; ri++){
+            const tr = trs[ri];
+            const tcs = tr.getElementsByTagNameNS ? tr.getElementsByTagNameNS(WNS,'tc') : tr.getElementsByTagName('w:tc');
+            const row = [];
+            for (let ci=0; ci<tcs.length; ci++){
+              const tc = tcs[ci];
+              const texts = tc.getElementsByTagNameNS ? tc.getElementsByTagNameNS(WNS,'t') : tc.getElementsByTagName('w:t');
+              let content = '';
+              for (let k=0; k<texts.length; k++) content += (texts[k].textContent||'');
+              row.push(content.trim());
+            }
+            rows.push(row);
+          }
+          const maxCols = rows.reduce((m,r)=>Math.max(m,r.length),0);
+          const normalize = (arr)=>{ const a=arr.slice(0,maxCols); while(a.length<maxCols) a.push(''); return a; };
+          let header = [];
+          let body = [];
+          if (rows.length){
+            if (headerFirst){ header = normalize(rows[0]); body = rows.slice(1).map(normalize); }
+            else { header = Array.from({length:maxCols}, (_,i)=>`列${i+1}`); body = rows.map(normalize); }
+          }
+          out.push({ header, rows: body });
+        }
+        return out;
+      } catch(err){ console.error(err); alert('解析 DOCX 失败：'+ err); return []; }
+    }
+  </script>
+</body>
+</html>
